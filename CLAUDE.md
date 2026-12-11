@@ -38,14 +38,16 @@ cargo run --example main /path/to/barcode/image.png
 The project is structured as follows:
 
 1. **C++ Integration**: The project uses bindgen and cc crates to generate Rust bindings for the ZXing-CPP library.
-   - `build.rs` compiles the C++ source files from the zxing-cpp submodule
+   - `build.rs` compiles the reader-only C++ source files from the zxing-cpp submodule (the list mirrors `zxing-cpp/core/CMakeLists.txt` with `ZXING_READERS=ON`, `ZXING_WRITERS=OFF`, `ZXING_C_API=ON`) and writes the `Version.h` that cmake's `configure_file` would generate
+   - `src/lib.rs`, `src/bindings.rs` and `src/tests.rs` are copies of upstream `zxing-cpp/wrappers/rust/src` at the submodule's tag, minus the writer API (`BarcodeCreator`, `BarcodeWriter`, `Image`), plus the `BarcodeFormat` variants upstream's enum misses
    - `src/bindings.rs` contains the generated FFI bindings
 
 2. **Core Components**:
    - `ImageView`: Wrapper for ZXing's image representation
-   - `ReaderOptions`: Configuration for barcode reading operations
+   - `BarcodeFormat` / `BarcodeFormats`: symbologies and their variants (e.g. `EANUPC` → `EAN13`, `UPCA`), a list of them selects what to read
+   - `BarcodeReader`: Configuration for barcode reading operations
    - `Barcode`: Represents a detected barcode with various metadata
-   - `read_barcodes()`: Main function for scanning and reading barcodes
+   - `read().formats(..).from(image)`: Main entry point for scanning and reading barcodes
 
 3. **Features**:
    - `image`: Enables integration with the Rust "image" crate

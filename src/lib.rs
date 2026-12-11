@@ -1,11 +1,11 @@
-/*
-* Copyright 2024 Axel Waggershauser
-*/
+// Copyright 2024-2026 Axel Waggershauser
 // SPDX-License-Identifier: Apache-2.0
 
+#![allow(unknown_lints)] // backward compatibility
 #![allow(unused_unsafe)]
 #![allow(clippy::useless_transmute)]
 #![allow(clippy::redundant_closure_call)]
+#![allow(clippy::missing_transmute_annotations)] // introduced in 1.79
 
 mod tests;
 
@@ -19,12 +19,12 @@ mod bindings {
 
 use bindings::*;
 
-use flagset::{flags, FlagSet};
 use paste::paste;
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString, NulError};
+use std::ffi::{CStr, CString, NulError, c_char, c_int, c_void};
 use std::fmt::{Display, Formatter};
 use std::marker::PhantomData;
 use std::mem::transmute;
+use std::ptr::null;
 use std::rc::Rc;
 use thiserror::Error;
 
@@ -65,11 +65,13 @@ fn c2r_str(str: *mut c_char) -> String {
 	res
 }
 
-fn c2r_vec(buf: *mut u8, len: c_int) -> Vec<u8> {
-	let mut res = Vec::<u8>::new();
-	if !buf.is_null() && len > 0 {
-		unsafe { res = std::slice::from_raw_parts(buf, len as usize).to_vec() };
-		unsafe { ZXing_free(buf as *mut c_void) };
+fn c2r_vec<T: Copy>(buf: *mut T, len: c_int) -> Vec<T> {
+	let mut res = Vec::<T>::new();
+	if !buf.is_null() {
+		if len > 0 {
+			unsafe { res = std::slice::from_raw_parts(buf, len as usize).to_vec() };
+		}
+		unsafe { ZXing_free(buf.cast()) };
 	}
 	res
 }
@@ -81,6 +83,8 @@ fn last_error() -> Error {
 	}
 }
 
+// MARK: - Convenience macros
+
 macro_rules! last_error_or {
 	($expr:expr) => {
 		match unsafe { ZXing_LastErrorMsg().as_mut() } {
@@ -90,48 +94,149 @@ macro_rules! last_error_or {
 	};
 }
 
-macro_rules! make_zxing_enum {
-    ($name:ident { $($field:ident),* }) => {
-        #[repr(u32)]
-        #[derive(Debug, Copy, Clone, PartialEq)]
-        pub enum $name {
-            $($field = paste! { [<ZXing_ $name _ $field>] },)*
-        }
-    }
+macro_rules! last_error_if_null_or {
+	($ptr:ident, $expr:expr) => {
+		match $ptr.is_null() {
+			true => Err(last_error()),
+			false => Ok($expr),
+		}
+	};
 }
 
-macro_rules! make_zxing_flags {
-    ($name:ident { $($field:ident),* }) => {
-        flags! {
-            #[repr(u32)]
-            pub enum $name: c_uint {
-                $($field = paste! { [<ZXing_ $name _ $field>] },)*
-            }
-        }
-    }
+macro_rules! make_zxing_class {
+	($r_class:ident, $c_class:ident) => {
+		paste! {
+			pub struct $r_class(*mut $c_class);
+
+			impl Drop for $r_class {
+				fn drop(&mut self) {
+					unsafe { [<$c_class _delete>](self.0) }
+				}
+			}
+		}
+	};
 }
+
+macro_rules! make_zxing_class_with_default {
+	($r_class:ident, $c_class:ident) => {
+		make_zxing_class!($r_class, $c_class);
+		paste! {
+			impl $r_class {
+				pub fn new() -> Self {
+					unsafe { $r_class([<$c_class _new>]()) }
+				}
+			}
+
+			impl Default for $r_class {
+				fn default() -> Self {
+					Self::new()
+				}
+			}
+		}
+	};
+}
+
+macro_rules! getter {
+	($class:ident, $c_name:ident, $r_name:ident, $conv:expr, $type:ty) => {
+		pub fn $r_name(&self) -> $type {
+			paste! { unsafe { $conv([<ZXing_ $class _ $c_name>](self.0)) } }
+		}
+	};
+	($class:ident, $c_name:ident, $conv:expr, $type:ty) => {
+		paste! { getter! { $class, $c_name, [<$c_name:snake>], $conv, $type } }
+	};
+}
+
+/// Expands to a set of convenience accessors for a given wrapper type.
+///
+/// - A builder-style setter: `fn name(self, v: impl AsRef/Into) -> Self`
+/// - A mutable setter: `fn set_name(&mut self, v: impl AsRef/Into) -> &mut Self`
+/// - A getter: `fn get_name(&self) -> T`
+///
+/// Works for `String` and other value types. TODO: support slices/arrays
+macro_rules! property {
+	($class:ident, $c_name:ident, $r_name:ident, String) => {
+		pub fn $r_name(self, v: impl AsRef<str>) -> Self {
+			let cstr = CString::new(v.as_ref()).unwrap();
+			paste! { unsafe { [<ZXing_ $class _set $c_name>](self.0, cstr.as_ptr()) } };
+			self
+		}
+
+		paste! {
+			pub fn [<set_ $r_name>](&mut self, v : impl AsRef<str>) -> &mut Self {
+				let cstr = CString::new(v.as_ref()).unwrap();
+				unsafe { [<ZXing_ $class _set $c_name>](self.0, cstr.as_ptr()) };
+				self
+			}
+
+			pub fn [<get_ $r_name>](&self) -> String {
+				unsafe { c2r_str([<ZXing_ $class _get $c_name>](self.0)) }
+			}
+		}
+	};
+
+	($class:ident, $c_name:ident, $r_name:ident, $type:ty) => {
+		pub fn $r_name(self, v: impl Into<$type>) -> Self {
+			paste! { unsafe { [<ZXing_ $class _set $c_name>](self.0, transmute(v.into())) } };
+			self
+		}
+
+		paste! {
+			pub fn [<set_ $r_name>](&mut self, v : impl Into<$type>) -> &mut Self {
+				unsafe { [<ZXing_ $class _set $c_name>](self.0, transmute(v.into())) };
+				self
+			}
+
+			pub fn [<get_ $r_name>](&self) -> $type {
+				unsafe { transmute([<ZXing_ $class _get $c_name>](self.0)) }
+			}
+		}
+	};
+
+	($class:ident, $c_name:ident, $type:ty) => {
+		paste! { property! { $class, $c_name, [<$c_name:snake>], $type } }
+	};
+}
+
+macro_rules! make_zxing_enum {
+	($name:ident { $($field:ident),* }) => {
+		#[repr(u32)]
+		#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord)]
+		pub enum $name {
+			$($field = paste! { [<ZXing_ $name _ $field>] },)*
+		}
+	}
+}
+
+// MARK: - Enums
+
 #[rustfmt::skip] // workaround for broken #[rustfmt::skip::macros(make_zxing_enum)]
-make_zxing_enum!(ImageFormat { Lum, RGB, RGBX });
+make_zxing_enum!(ImageFormat { Lum, LumA, RGB, BGR, RGBA, ARGB, BGRA, ABGR });
 #[rustfmt::skip]
 make_zxing_enum!(ContentType { Text, Binary, Mixed, GS1, ISO15434, UnknownECI });
 #[rustfmt::skip]
 make_zxing_enum!(Binarizer { LocalAverage, GlobalHistogram, FixedThreshold, BoolCast });
 #[rustfmt::skip]
-make_zxing_enum!(TextMode { Plain, ECI, HRI, Hex, Escaped });
+make_zxing_enum!(TextMode { Plain, ECI, HRI, Escaped, Hex, HexECI });
 #[rustfmt::skip]
 make_zxing_enum!(EanAddOnSymbol { Ignore, Read, Require });
 
 #[rustfmt::skip]
-make_zxing_flags!(BarcodeFormat {
-	None, Aztec, Codabar, Code39, Code93, Code128, DataBar, DataBarExpanded, DataMatrix, EAN8, EAN13, ITF,
-	MaxiCode, PDF417, QRCode, UPCA, UPCE, MicroQRCode, RMQRCode, DXFilmEdge, LinearCodes, MatrixCodes, Any
+make_zxing_enum!(BarcodeFormat {
+	Invalid, None, All, AllReadable, AllCreatable, AllLinear, AllMatrix, AllGS1, AllRetail, AllIndustrial,
+	Codabar, Code39, Code39Std, Code39Ext, Code32, PZN, Code93, Code128, ITF, ITF14,
+	DataBar, DataBarOmni, DataBarStk, DataBarStkOmni, DataBarLtd, DataBarExp, DataBarExpStk,
+	EANUPC, EAN13, EAN8, EAN5, EAN2, ISBN, UPCA, UPCE,
+	Telepen, TelepenAlpha, TelepenNumeric, OtherBarcode, DXFilmEdge,
+	PDF417, CompactPDF417, MicroPDF417,
+	Aztec, AztecCode, AztecRune,
+	QRCode, QRCodeModel1, QRCodeModel2, MicroQRCode, RMQRCode,
+	DataMatrix, MaxiCode
 });
-
-pub type BarcodeFormats = FlagSet<BarcodeFormat>;
 
 impl Display for BarcodeFormat {
 	fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-		write!(f, "{}", unsafe { c2r_str(ZXing_BarcodeFormatToString(BarcodeFormats::from(*self).bits())) })
+		write!(f, "{}", unsafe { c2r_str(ZXing_BarcodeFormatToString(transmute(*self))) })
 	}
 }
 
@@ -140,6 +245,121 @@ impl Display for ContentType {
 		write!(f, "{}", unsafe { c2r_str(ZXing_ContentTypeToString(transmute(*self))) })
 	}
 }
+
+impl BarcodeFormat {
+	pub fn symbology(self) -> BarcodeFormat {
+		unsafe { transmute(ZXing_BarcodeFormatSymbology(transmute(self))) }
+	}
+}
+
+// MARK: - BarcodeFormats
+
+#[derive(Clone, Debug, Default)]
+pub struct BarcodeFormats(pub Vec<BarcodeFormat>);
+
+impl BarcodeFormats {
+	pub fn as_slice(&self) -> &[BarcodeFormat] {
+		&self.0
+	}
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+	pub fn contains(&self, f: BarcodeFormat) -> bool {
+		self.0.contains(&f)
+	}
+	pub fn iter(&self) -> std::slice::Iter<'_, BarcodeFormat> {
+		self.0.iter()
+	}
+
+	pub fn list(filter: BarcodeFormat) -> Self {
+		let mut size: c_int = 0;
+		let ptr = unsafe { ZXing_BarcodeFormatsList(transmute(filter), &mut size) } as *mut BarcodeFormat;
+		BarcodeFormats(c2r_vec(ptr, size))
+	}
+}
+
+impl PartialEq<[BarcodeFormat]> for BarcodeFormats {
+	fn eq(&self, other: &[BarcodeFormat]) -> bool {
+		self.0.as_slice() == other
+	}
+}
+
+impl PartialEq<BarcodeFormats> for [BarcodeFormat] {
+	fn eq(&self, other: &BarcodeFormats) -> bool {
+		self == other.0.as_slice()
+	}
+}
+
+impl Display for BarcodeFormats {
+	fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+		write!(f, "{}", unsafe {
+			c2r_str(ZXing_BarcodeFormatsToString(transmute(self.0.as_ptr()), self.0.len() as c_int))
+		})
+	}
+}
+
+// Add conversions so single values/slices/vecs can be passed conveniently
+// impl From<BarcodeFormat> for BarcodeFormats {
+// 	fn from(f: BarcodeFormat) -> Self {
+// 		BarcodeFormats(vec![f])
+// 	}
+// }
+impl From<Vec<BarcodeFormat>> for BarcodeFormats {
+	fn from(v: Vec<BarcodeFormat>) -> Self {
+		BarcodeFormats(v)
+	}
+}
+impl From<&[BarcodeFormat]> for BarcodeFormats {
+	fn from(s: &[BarcodeFormat]) -> Self {
+		BarcodeFormats(s.to_vec())
+	}
+}
+
+impl AsRef<[BarcodeFormat]> for BarcodeFormats {
+	fn as_ref(&self) -> &[BarcodeFormat] {
+		&self.0
+	}
+}
+
+impl AsRef<[BarcodeFormat]> for BarcodeFormat {
+	fn as_ref(&self) -> &[BarcodeFormat] {
+		std::slice::from_ref(self)
+	}
+}
+
+pub trait FromStr: Sized {
+	fn from_str(str: impl AsRef<str>) -> Result<Self, Error>;
+}
+
+impl FromStr for BarcodeFormat {
+	fn from_str(str: impl AsRef<str>) -> Result<BarcodeFormat, Error> {
+		let cstr = CString::new(str.as_ref())?;
+		let fmt = unsafe { ZXing_BarcodeFormatFromString(cstr.as_ptr()) };
+		if fmt == ZXing_BarcodeFormat_Invalid {
+			last_error_or!(BarcodeFormat::Invalid)
+		} else {
+			Ok(unsafe { transmute(fmt) })
+		}
+	}
+}
+
+impl FromStr for BarcodeFormats {
+	fn from_str(str: impl AsRef<str>) -> Result<BarcodeFormats, Error> {
+		let cstr = CString::new(str.as_ref())?;
+		let mut size: c_int = 0;
+		let ptr = unsafe { ZXing_BarcodeFormatsFromString(cstr.as_ptr(), &mut size) } as *mut BarcodeFormat;
+		if ptr.is_null() {
+			last_error_or!(BarcodeFormats::default())
+		} else {
+			Ok(BarcodeFormats(c2r_vec(ptr, size)))
+		}
+	}
+}
+
+// MARK: - ImageView
 
 #[derive(Debug, PartialEq)]
 struct ImageViewOwner<'a>(*mut ZXing_ImageView, PhantomData<&'a u8>);
@@ -180,20 +400,16 @@ impl<'a> ImageView<'a> {
 		row_stride: U,
 		pix_stride: U,
 	) -> Result<Self, Error> {
-		let iv = unsafe {
-			ZXing_ImageView_new(
+		unsafe {
+			let iv = ZXing_ImageView_new(
 				ptr,
 				Self::try_into_int(width)?,
 				Self::try_into_int(height)?,
 				format as ZXing_ImageFormat,
 				Self::try_into_int(row_stride)?,
 				Self::try_into_int(pix_stride)?,
-			)
-		};
-		if iv.is_null() {
-			Err(last_error())
-		} else {
-			Ok(ImageView(Rc::new(ImageViewOwner(iv, PhantomData))))
+			);
+			last_error_if_null_or!(iv, ImageView(Rc::new(ImageViewOwner(iv, PhantomData))))
 		}
 	}
 
@@ -208,21 +424,17 @@ impl<'a> ImageView<'a> {
 				0,
 				0,
 			);
-			if iv.is_null() {
-				Err(last_error())
-			} else {
-				Ok(ImageView(Rc::new(ImageViewOwner(iv, PhantomData))))
-			}
+			last_error_if_null_or!(iv, ImageView(Rc::new(ImageViewOwner(iv, PhantomData))))
 		}
 	}
 
 	pub fn cropped(self, left: i32, top: i32, width: i32, height: i32) -> Self {
-		unsafe { ZXing_ImageView_crop((self.0).0, left, top, width, height) };
+		unsafe { ZXing_ImageView_crop((self.0).0, left, top, width, height) }
 		self
 	}
 
 	pub fn rotated(self, degree: i32) -> Self {
-		unsafe { ZXing_ImageView_rotate((self.0).0, degree) };
+		unsafe { ZXing_ImageView_rotate((self.0).0, degree) }
 		self
 	}
 }
@@ -244,83 +456,36 @@ impl<'a> TryFrom<&'a image::DynamicImage> for ImageView<'a> {
 	fn try_from(img: &'a image::DynamicImage) -> Result<Self, Error> {
 		let format = match img {
 			image::DynamicImage::ImageLuma8(_) => Some(ImageFormat::Lum),
+			image::DynamicImage::ImageLumaA8(_) => Some(ImageFormat::LumA),
 			image::DynamicImage::ImageRgb8(_) => Some(ImageFormat::RGB),
-			image::DynamicImage::ImageRgba8(_) => Some(ImageFormat::RGBX),
+			image::DynamicImage::ImageRgba8(_) => Some(ImageFormat::RGBA),
 			_ => None,
 		};
 		match format {
 			Some(format) => Ok(ImageView::from_slice(img.as_bytes(), img.width(), img.height(), format)?),
-			None => Err(Error::InvalidInput("Invalid image format (must be either luma8|rgb8|rgba8)".to_string())),
+			None => Err(Error::InvalidInput("Invalid image format (must be either luma8|lumaA8|rgb8|rgba8)".to_string())),
 		}
 	}
 }
 
-pub struct ReaderOptions(*mut ZXing_ReaderOptions);
+// MARK: - Error
 
-impl Drop for ReaderOptions {
-	fn drop(&mut self) {
-		unsafe { ZXing_ReaderOptions_delete(self.0) }
-	}
+#[derive(Error, Debug, PartialEq)]
+pub enum BarcodeError {
+	#[error("")]
+	None(),
+
+	#[error("{0}")]
+	Checksum(String),
+
+	#[error("{0}")]
+	Format(String),
+
+	#[error("{0}")]
+	Unsupported(String),
 }
 
-impl Default for ReaderOptions {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl AsRef<ReaderOptions> for ReaderOptions {
-	fn as_ref(&self) -> &ReaderOptions {
-		self
-	}
-}
-
-macro_rules! property {
-	($name:ident, $type:ty) => {
-		pub fn $name(self, v: impl Into<$type>) -> Self {
-			paste! { unsafe { [<ZXing_ReaderOptions_set $name:camel>](self.0, transmute(v.into())) } };
-			self
-		}
-
-		paste! {
-			pub fn [<set_ $name>](&mut self, v : impl Into<$type>) -> &mut Self {
-				unsafe { [<ZXing_ReaderOptions_set $name:camel>](self.0, transmute(v.into())) };
-				self
-			}
-
-			pub fn [<get_ $name>](&self) -> $type {
-				unsafe { transmute([<ZXing_ReaderOptions_get $name:camel>](self.0)) }
-			}
-		}
-	};
-}
-
-impl ReaderOptions {
-	pub fn new() -> Self {
-		unsafe { ReaderOptions(ZXing_ReaderOptions_new()) }
-	}
-
-	property!(try_harder, bool);
-	property!(try_rotate, bool);
-	property!(try_invert, bool);
-	property!(try_downscale, bool);
-	property!(is_pure, bool);
-	property!(return_errors, bool);
-	property!(formats, BarcodeFormats);
-	property!(text_mode, TextMode);
-	property!(binarizer, Binarizer);
-	property!(ean_add_on_symbol, EanAddOnSymbol);
-	property!(max_number_of_symbols, i32);
-	property!(min_line_count, i32);
-}
-
-pub struct Barcode(*mut ZXing_Barcode);
-
-impl Drop for Barcode {
-	fn drop(&mut self) {
-		unsafe { ZXing_Barcode_delete(self.0) }
-	}
-}
+// MARK: - Point, Position
 
 pub type PointI = ZXing_PointI;
 #[repr(C)]
@@ -346,28 +511,26 @@ impl Display for Position {
 	}
 }
 
-macro_rules! getter {
-	($r_name:ident, $c_name:ident, $conv:expr, $type:ty) => {
-		pub fn $r_name(&self) -> $type {
-			paste! { unsafe { $conv([<ZXing_Barcode_ $c_name>](self.0)) } }
-		}
-	};
-}
+// MARK: - Barcode
+
+make_zxing_class!(Barcode, ZXing_Barcode);
 
 impl Barcode {
-	getter!(is_valid, isValid, transmute, bool);
-	getter!(format, format, (|f| BarcodeFormats::new(f).unwrap().into_iter().last().unwrap()), BarcodeFormat);
-	getter!(content_type, contentType, transmute, ContentType);
-	getter!(text, text, c2r_str, String);
-	getter!(ec_level, ecLevel, c2r_str, String);
-	getter!(error_message, errorMsg, c2r_str, String);
-	getter!(symbology_identifier, symbologyIdentifier, c2r_str, String);
-	getter!(position, position, transmute, Position);
-	getter!(orientation, orientation, transmute, i32);
-	getter!(has_eci, hasECI, transmute, bool);
-	getter!(is_inverted, isInverted, transmute, bool);
-	getter!(is_mirrored, isMirrored, transmute, bool);
-	getter!(line_count, lineCount, transmute, i32);
+	getter!(Barcode, isValid, transmute, bool);
+	getter!(Barcode, format, transmute, BarcodeFormat);
+	getter!(Barcode, symbology, transmute, BarcodeFormat);
+	getter!(Barcode, contentType, transmute, ContentType);
+	getter!(Barcode, text, c2r_str, String);
+	getter!(Barcode, symbologyIdentifier, c2r_str, String);
+	getter!(Barcode, position, transmute, Position);
+	getter!(Barcode, rotation, transmute, i32);
+	getter!(Barcode, hasECI, has_eci, transmute, bool);
+	getter!(Barcode, isInverted, transmute, bool);
+	getter!(Barcode, isMirrored, transmute, bool);
+	getter!(Barcode, lineCount, transmute, i32);
+	getter!(Barcode, sequenceSize, transmute, i32);
+	getter!(Barcode, sequenceIndex, transmute, i32);
+	getter!(Barcode, sequenceId, c2r_str, String);
 
 	pub fn bytes(&self) -> Vec<u8> {
 		let mut len: c_int = 0;
@@ -377,37 +540,95 @@ impl Barcode {
 		let mut len: c_int = 0;
 		unsafe { c2r_vec(ZXing_Barcode_bytesECI(self.0, &mut len), len) }
 	}
-}
 
-pub fn barcode_formats_from_string(str: impl AsRef<str>) -> Result<BarcodeFormats, Error> {
-	let cstr = CString::new(str.as_ref())?;
-	let res = unsafe { BarcodeFormats::new_unchecked(ZXing_BarcodeFormatsFromString(cstr.as_ptr())) };
-	match res.bits() {
-		u32::MAX => last_error_or!(BarcodeFormats::default()),
-		0 => Ok(BarcodeFormats::full()),
-		_ => Ok(res),
+	pub fn extra(&self) -> String {
+		unsafe { c2r_str(ZXing_Barcode_extra(self.0, null())) }
 	}
-}
 
-pub fn read_barcodes<'a, IV, RO, E>(image: IV, opts: RO) -> Result<Vec<Barcode>, Error>
-where
-	IV: TryInto<ImageView<'a>, Error = E>,
-	E: Into<Error>,
-	RO: AsRef<ReaderOptions>,
-{
-	let iv_: ImageView = image.try_into().map_err(Into::into)?;
-	unsafe {
-		let results = ZXing_ReadBarcodes((iv_.0).0, opts.as_ref().0);
-		if !results.is_null() {
-			let size = ZXing_Barcodes_size(results);
-			let mut vec = Vec::<Barcode>::with_capacity(size as usize);
-			for i in 0..size {
-				vec.push(Barcode(ZXing_Barcodes_move(results, i)));
-			}
-			ZXing_Barcodes_delete(results);
-			Ok(vec)
-		} else {
-			Err(last_error())
+	pub fn extra_with_key(&self, key: impl AsRef<str>) -> String {
+		let cstr = CString::new(key.as_ref()).unwrap();
+		unsafe { c2r_str(ZXing_Barcode_extra(self.0, cstr.as_ptr())) }
+	}
+
+	pub fn error(&self) -> BarcodeError {
+		let error_type = unsafe { ZXing_Barcode_errorType(self.0) };
+		let error_msg = unsafe { c2r_str(ZXing_Barcode_errorMsg(self.0)) };
+		#[allow(non_upper_case_globals)]
+		match error_type {
+			ZXing_ErrorType_None => BarcodeError::None(),
+			ZXing_ErrorType_Format => BarcodeError::Format(error_msg),
+			ZXing_ErrorType_Checksum => BarcodeError::Checksum(error_msg),
+			ZXing_ErrorType_Unsupported => BarcodeError::Unsupported(error_msg),
+			_ => panic!("Internal error: invalid ZXing_ErrorType"),
 		}
 	}
+
+	#[deprecated(note = "Use rotation instead")]
+	pub fn orientation(&self) -> i32 {
+		self.rotation()
+	}
+}
+
+// MARK: - BarcodeReader
+
+make_zxing_class_with_default!(BarcodeReader, ZXing_ReaderOptions);
+
+impl BarcodeReader {
+	property!(ReaderOptions, TryHarder, bool);
+	property!(ReaderOptions, TryRotate, bool);
+	property!(ReaderOptions, TryInvert, bool);
+	property!(ReaderOptions, TryDownscale, bool);
+	property!(ReaderOptions, TryDenoise, bool);
+	property!(ReaderOptions, IsPure, bool);
+	property!(ReaderOptions, ValidateOptionalChecksum, bool);
+	property!(ReaderOptions, ReturnErrors, bool);
+	property!(ReaderOptions, Binarizer, Binarizer);
+	property!(ReaderOptions, EanAddOnSymbol, EanAddOnSymbol);
+	property!(ReaderOptions, TextMode, TextMode);
+	property!(ReaderOptions, MinLineCount, i32);
+	property!(ReaderOptions, MaxNumberOfSymbols, i32);
+
+	pub fn formats(self, v: impl AsRef<[BarcodeFormat]>) -> Self {
+		unsafe { ZXing_ReaderOptions_setFormats(self.0, transmute(v.as_ref().as_ptr()), v.as_ref().len() as c_int) };
+		self
+	}
+
+	pub fn set_formats(&mut self, v: impl AsRef<[BarcodeFormat]>) -> &mut Self {
+		unsafe { ZXing_ReaderOptions_setFormats(self.0, transmute(v.as_ref().as_ptr()), v.as_ref().len() as c_int) };
+		self
+	}
+
+	pub fn get_formats(&self) -> BarcodeFormats {
+		let mut size: c_int = 0;
+		let ptr = unsafe { ZXing_ReaderOptions_getFormats(self.0, &mut size) } as *mut BarcodeFormat;
+		BarcodeFormats(c2r_vec(ptr, size))
+	}
+
+	pub fn from<'a, IV>(&self, image: IV) -> Result<Vec<Barcode>, Error>
+	where
+		IV: TryInto<ImageView<'a>>,
+		IV::Error: Into<Error>,
+	{
+		let iv_: ImageView = image.try_into().map_err(Into::into)?;
+		unsafe {
+			let results = ZXing_ReadBarcodes((iv_.0).0, self.0);
+			if !results.is_null() {
+				let size = ZXing_Barcodes_size(results);
+				let mut vec = Vec::<Barcode>::with_capacity(size as usize);
+				for i in 0..size {
+					vec.push(Barcode(ZXing_Barcodes_move(results, i)));
+				}
+				ZXing_Barcodes_delete(results);
+				Ok(vec)
+			} else {
+				Err(last_error())
+			}
+		}
+	}
+}
+
+// MARK: - Convenience Functions
+
+pub fn read() -> BarcodeReader {
+	BarcodeReader::default()
 }
