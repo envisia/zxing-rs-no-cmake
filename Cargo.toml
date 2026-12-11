@@ -32,4 +32,4 @@ image = {version = "0.25"}
 
 [build-dependencies]
 cc = { version = "1",  features = ["parallel"] }
-bindgen = "0.71"
+bindgen = "0.73"
