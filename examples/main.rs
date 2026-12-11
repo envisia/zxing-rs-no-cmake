@@ -22,8 +22,8 @@ fn main() -> anyhow::Result<()> {
         ImageFormat::Lum,
     )?;
 
-    let formats = barcode_formats_from_string(formats.unwrap_or_default())?;
-    let opts = ReaderOptions::default()
+    let formats = BarcodeFormats::from_str(formats.unwrap_or_default())?;
+    let reader = read()
         .formats(formats)
         .try_harder(true)
         .try_invert(false)
@@ -31,9 +31,9 @@ fn main() -> anyhow::Result<()> {
         .try_downscale(false);
 
     #[cfg(feature = "image")]
-    let barcodes = read_barcodes(&image, &opts)?;
+    let barcodes = reader.from(&image)?;
     #[cfg(not(feature = "image"))]
-    let barcodes = read_barcodes(iv, opts)?;
+    let barcodes = reader.from(iv)?;
 
     if barcodes.is_empty() {
         println!("No barcode found.");
@@ -42,12 +42,13 @@ fn main() -> anyhow::Result<()> {
             println!("Text:       {}", barcode.text());
             println!("Bytes:      {:?}", barcode.bytes());
             println!("Format:     {}", barcode.format());
+            println!("Symbology:  {}", barcode.symbology());
             println!("Content:    {}", barcode.content_type());
             println!("Identifier: {}", barcode.symbology_identifier());
-            println!("EC Level:   {}", barcode.ec_level());
-            println!("Error:      {}", barcode.error_message());
-            println!("Rotation:   {}", barcode.orientation());
+            println!("Error:      {}", barcode.error());
+            println!("Rotation:   {}", barcode.rotation());
             println!("Position:   {}", barcode.position());
+            println!("Extra:      {}", barcode.extra());
             println!();
         }
     }
